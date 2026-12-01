@@ -1,0 +1,35 @@
+# ---- Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+
+# ---- Data & hasil (puluhan GB, tidak masuk git)
+# data/ berisi JPEG sumber, hasil generate, dan foto asli berlabel.
+# runs/ berisi preview, checkpoint, log training.
+data/
+runs/
+*.onnx
+
+# ---- Konfigurasi lokal & rahasia
+# settings.json berisi API key. Jangan pernah commit.
+.claude/settings.json
+.claude/settings.local.json
+# helper graft di-generate per mesin (path absolut berisi username lokal) dan
+# hanya dipanggil dari settings.json yang di-ignore.
+.claude/helpers/
+.env
+.env.*
+!.env.example
+
+# ---- graft: cache graph lokal, regenerable lewat `graft build`
+# CATATAN: jangan pakai pola "graft/" — itu ikut meng-ignore .claude/skills/graft/
+# dan graft/INDEX.md. Dua baris di bawah hanya mengenai hasil build di root.
+/graft/.graph/
+/graft/.cache/
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+graft/
+
+.claude/
