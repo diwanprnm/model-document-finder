@@ -3,7 +3,7 @@ title: Raise inference resolution before touching augmentation; val IoU on synth
 author: Diwanprnm
 date: 2026-12-08
 branch: main
-cost: { minutes: 144, tokens: 1635111 }
+cost: { minutes: 151, tokens: 2061083 }
 id: l-6178b4b3
 scope: repo
 status: active
@@ -33,6 +33,14 @@ Synthetic test also improved: err 4.2 -> 2.4 permille, pass@5 75.0 -> 92.1%.
 Checkpoint selection in `train/train.py` now uses `validate_real()` (pass@10 on
 labelled photos), not synthetic val IoU. Falls back to val IoU only when
 `D:/data/real/quads.jsonl` is absent.
+Merging a labelled folder into another: use `Copy-Item src\*.jpg src\*.jpeg -Destination dst\`,
+never `robocopy ... /XL`. `/XL` means "exclude files that exist only in the source" — it
+silently skipped all 18 new photos, so `quads.jsonl` had 63 rows while only 45 JPEGs
+existed on disk.
+
+`SynthDocs.__init__` now checks every `quads.jsonl` row against disk and raises
+`SystemExit` with the missing filenames. Previously the DataLoader died mid-epoch on
+`cv2.imread` returning None, discarding all progress in that epoch.
 
 ## Tried and ruled out
 Augmentation variants, each trained and measured on the same 45 photos:
@@ -53,6 +61,9 @@ because the corners do not line up. Do not add TTA.
 quad extraction. Do not spend time on `refine_corners` first.
 
 Mask threshold sweep 0.3-0.7 moves nothing (pass@10 31-33%).
+Diagnosing "file tidak terbaca" as corruption. The file was fine (`cv2.imread` on
+`data/pages/282_png.jpg` returned 640x640x3); it simply had never been copied. Check
+existence first: `pathlib.Path.exists()`, before blaming the decoder.
 
 ## Watch out
 Synthetic val IoU is not a selection signal. A model with val IoU 0.9870 scored
@@ -70,3 +81,11 @@ In the code:
 - `train/dataset.py`: reverted to original augmentation; LUT gamma helper removed
 - `tools/compare_ckpt.py`: A/B two checkpoints on one shared set
 - `runs/best_v1_baseline.pt`: the checkpoint to beat
+`robocopy` needs each pattern as its own argument and does not glob like `Copy-Item`.
+`/XL` is the inverse of "copy missing", which reads as if it meant that.
+
+Appending labels twice silently doubles the row count. Verify the count after append:
+63 expected, 81 means it ran twice.
+
+- `train/dataset.py`: missing-file check in `SynthDocs.__init__`
+- `D:/data/real/quads.jsonl`: 63 labels, needs 63 files beside it
