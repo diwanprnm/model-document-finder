@@ -3,7 +3,7 @@ title: Raise inference resolution before touching augmentation; val IoU on synth
 author: Diwanprnm
 date: 2026-12-08
 branch: main
-cost: { minutes: 151, tokens: 2061083 }
+cost: { minutes: 152, tokens: 2064704 }
 id: l-6178b4b3
 scope: repo
 status: active
@@ -41,6 +41,19 @@ existed on disk.
 `SynthDocs.__init__` now checks every `quads.jsonl` row against disk and raises
 `SystemExit` with the missing filenames. Previously the DataLoader died mid-epoch on
 `cv2.imread` returning None, discarding all progress in that epoch.
+Before recommending a model be shipped or dropped, measure the model it must rival, on
+the same photos, on the same machine. `detect.ts` in scanner-app reads like the stronger
+engine (23 KB, three layered strategies, refuses to guess), but on 63 labelled phone
+photos at the same working resolution it scores lower than the model.
+
+Same 63 photos:
+- detect.ts (`quadFromLuma`, 480px): null_rate 14.3%, err_p50 32.5, pass@5 15.9%,
+  pass@10 27.0%, pass@20 36.5%
+- model (`best_v1_baseline.pt`, inference 384x512): null_rate 1.6%, err_p50 19.5,
+  pass@5 25.8%, pass@10 37.1%, pass@20 53.2%
+
+`quadFromLuma` is exported separately from the DOM, so the geometry can be measured
+headless with esbuild, with no dev server and no browser.
 
 ## Tried and ruled out
 Augmentation variants, each trained and measured on the same 45 photos:
@@ -64,6 +77,13 @@ Mask threshold sweep 0.3-0.7 moves nothing (pass@10 31-33%).
 Diagnosing "file tidak terbaca" as corruption. The file was fine (`cv2.imread` on
 `data/pages/282_png.jpg` returned 640x640x3); it simply had never been copied. Check
 existence first: `pathlib.Path.exists()`, before blaming the decoder.
+Judging `detect.ts` by file size and design intent. That produced a wrong conclusion
+("the model has not been tested against a stronger rival") which had to be retracted
+once measured. Read the code, but let the number decide.
+
+Benchmarked with a Node esbuild bundle rather than the existing `qa-crop-real.mjs`,
+because that fixture needs `page.evaluate` and a running dev server. `quadFromLuma`
+avoids the DOM entirely. Reuse this pattern for any future detect.ts measurement.
 
 ## Watch out
 Synthetic val IoU is not a selection signal. A model with val IoU 0.9870 scored
@@ -89,3 +109,18 @@ Appending labels twice silently doubles the row count. Verify the count after ap
 
 - `train/dataset.py`: missing-file check in `SynthDocs.__init__`
 - `D:/data/real/quads.jsonl`: 63 labels, needs 63 files beside it
+`quadFromLuma` returns `{x,y}` points; the label files store `[[x,y],...]`. Passing the
+JSON straight in produced every corner as `undefined`, so `err_p50` printed `NaN` and
+every pass@ gave 0.0%. Convert before comparing, or a broken result looks like a real one.
+
+Node has no JPEG decoder and scanner-app ships none; the benchmark takes `.gray` files
+(struct uint32 w, uint32 h, then w*h bytes) produced by the Python helper.
+
+`detect.ts` returning null is deliberate, not a defect: the caller keeps the full frame.
+A model that always answers is not strictly better at the 14% where detect.ts abstains;
+that comparison needs its own measurement.
+
+- `tools/bench_detect.py --prepare`: writes `<photo>.gray` at 360x480 into D:/data/real
+- `tools/bench_detect.ts`: measures `quadFromLuma`, prints null_rate/err_p50/pass@
+- bundling: `node_modules/@esbuild/win32-x64/esbuild.exe ../model-document-finder/tools/bench_detect.ts --bundle --format=esm --platform=node --outfile=scripts/_bench_detect.mjs`
+- import path from `model-document-finder/tools/` is `../../scanner-app/src/lib/detect`
