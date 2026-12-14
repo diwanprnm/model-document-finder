@@ -49,6 +49,12 @@ CFG = {
     "noise":      (1, 14),       # sigma noise
     # --- distraktor (pulpen / kabel / jari di atas kertas)
     "distract_p": 0.40,
+    # --- objek putih lain (kertas kedua, monitor, nampan) DI LUAR kertas target.
+    # Tanpa ini model belajar "piksel putih = kertas" dan menelan benda putih
+    # mana pun ke dalam mask. Diukur: frame dua kertas putih menghasilkan satu
+    # blob (mask 54.7k -> 71.1k px) dan quad-nya membentang keduanya.
+    # Hanya menggambar benda yang tidak menutupi quad GT, jadi label tetap benar.
+    "white_obj_p": 0.35,
 }
 
 NG = np.random.default_rng(0)  # generator numpy; di-seed ulang di main()
@@ -225,6 +231,54 @@ def add_distractor(canvas: np.ndarray, rng: random.Random) -> None:
                     rng.uniform(0, 180), 0, 360, (120, 145, 175), 3)
 
 
+def add_white_object(canvas: np.ndarray, q: np.ndarray, rng: random.Random) -> bool:
+    """Tempel benda putih lain di luar kertas target. In-place.
+
+    Ini yang mengajari model beda "kertas" dan "benda yang kebetulan putih".
+    Tanpa contoh negatif seperti ini, model menyatukan semuanya jadi satu blob
+    dan quad membentang dua benda.
+
+    Ditolak (return False) kalau menyentuh quad GT: label tetap harus menunjuk
+    kertas target saja. Dicoba beberapa kali, lalu menyerah — bukan wajib.
+    """
+    for _ in range(6):
+        kind = rng.choice(["sheet", "sheet", "monitor", "tray"])
+        if kind == "sheet":
+            w, h = rng.uniform(0.10, 0.35) * W, rng.uniform(0.10, 0.30) * H
+            box = cv2.boxPoints(((rng.uniform(0, W), rng.uniform(0, H)),
+                                 (w, h), rng.uniform(0, 180)))
+            shade = rng.uniform(200, 250)
+        elif kind == "monitor":
+            box = np.float32([[rng.uniform(0, W - 200), rng.uniform(0, H - 150)],
+                              [0, rng.uniform(0, H - 150)],
+                              [0, 0], [0, 0]])
+            cw, ch = rng.uniform(180, 340), rng.uniform(130, 220)
+            x, y = box[0]
+            box = np.float32([[x, y], [x + cw, y], [x + cw, y + ch], [x, y + ch]])
+            shade = rng.uniform(210, 255)
+        else:  # tray: papah putih tipis
+            cw, ch = rng.uniform(0.35, 0.8) * W, rng.uniform(0.06, 0.14) * H
+            x, y = rng.uniform(0, W - cw), rng.uniform(0, H - ch)
+            box = np.float32([[x, y], [x + cw, y], [x + cw, y + ch], [x, y + ch]])
+            shade = rng.uniform(195, 240)
+
+        mask = np.zeros((H, W), np.uint8)
+        cv2.fillPoly(mask, [box.astype(np.int32)], 255)
+        # Jangan menimpa kertas target: lerai dengan quad GT yang dilebarkan.
+        target = np.zeros((H, W), np.uint8)
+        cv2.fillPoly(target, [q.astype(np.int32)], 255)
+        target = cv2.dilate(target, np.ones((9, 9), np.uint8))
+        if np.any((mask > 0) & (target > 0)):
+            continue
+
+        color = (shade, shade, shade * rng.uniform(0.96, 1.0))
+        canvas[mask > 0] = color
+        # Sedikit tepi supaya tidak terlihat seperti tempelan rata.
+        cv2.polylines(canvas, [box.astype(np.int32)], True,
+                      tuple(v * 0.85 for v in color), rng.randint(1, 3))
+        return True
+    return False
+
 # ---------------------------------------------------------------- render
 
 def render(page: np.ndarray, bg: np.ndarray, rng: random.Random):
@@ -249,6 +303,11 @@ def render(page: np.ndarray, bg: np.ndarray, rng: random.Random):
 
     if rng.random() < CFG["distract_p"]:
         add_distractor(canvas, rng)
+
+    # Setelah kertas ditempel (q diketahui), sebelum fotometri: benda putih lain
+    # supaya model tidak menganggap semua piksel putih itu kertas.
+    if rng.random() < CFG.get("white_obj_p", 0):
+        add_white_object(canvas, q, rng)
 
     # Gradien lampu.
     gy, gx = np.mgrid[0:H, 0:W].astype(np.float32)
