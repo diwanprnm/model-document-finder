@@ -3,7 +3,7 @@ title: Raise inference resolution before touching augmentation; val IoU on synth
 author: Diwanprnm
 date: 2026-12-08
 branch: main
-cost: { minutes: 152, tokens: 2064704 }
+cost: { minutes: 153, tokens: 2069025 }
 id: l-6178b4b3
 scope: repo
 status: active
@@ -54,6 +54,14 @@ Same 63 photos:
 
 `quadFromLuma` is exported separately from the DOM, so the geometry can be measured
 headless with esbuild, with no dev server and no browser.
+ONNX Runtime Web is vendored into the app's `public/ort/` and served by the app
+itself, not fetched from jsDelivr. A phone on the same WiFi had no reliable route
+to the CDN, and the pinned-version trick broke the moment the runtime and its
+wasm diverged.
+
+The model runs on WebGPU at **107 ms median on a mid-range Android phone**
+(0.7 ms jitter across 10 runs), against an 800 ms gate. That number is what the
+whole integration was justified on, and it was measured on the device.
 
 ## Tried and ruled out
 Augmentation variants, each trained and measured on the same 45 photos:
@@ -84,6 +92,14 @@ once measured. Read the code, but let the number decide.
 Benchmarked with a Node esbuild bundle rather than the existing `qa-crop-real.mjs`,
 because that fixture needs `page.evaluate` and a running dev server. `quadFromLuma`
 avoids the DOM entirely. Reuse this pattern for any future detect.ts measurement.
+- **Serving the runtime from a CDN.** Worked on the laptop, stalled on the phone.
+  Vendoring removes the network from the equation.
+- **Waiting for the model on the first capture.** The wasm alone is 28 MB and the
+  capture UI locks while it downloads, which looks like a hang. Warm the load at
+  app launch and fall back to the classic detector when it is not ready yet.
+- **`crypto.randomUUID()` for document ids.** Only exists on a secure origin;
+  opening the app from a phone at `http://192.168.x.x` is not one, so every "new
+  document" threw. `crypto.getRandomValues` has no such restriction.
 
 ## Watch out
 Synthetic val IoU is not a selection signal. A model with val IoU 0.9870 scored
@@ -124,3 +140,50 @@ that comparison needs its own measurement.
 - `tools/bench_detect.ts`: measures `quadFromLuma`, prints null_rate/err_p50/pass@
 - bundling: `node_modules/@esbuild/win32-x64/esbuild.exe ../model-document-finder/tools/bench_detect.ts --bundle --format=esm --platform=node --outfile=scripts/_bench_detect.mjs`
 - import path from `model-document-finder/tools/` is `../../scanner-app/src/lib/detect`
+Two traps cost most of a session and neither produces an honest error message.
+Both are in the scanner-app sibling repo:
+
+1. **The wasm file name is not guessable and the failure is silent.**
+   `ort.webgpu.min.mjs` does not request the `jsep` build, it requests
+   `ort-wasm-simd-threaded.asyncify.mjs`. Serve the wrong name and the static host
+   answers with `index.html`, which the browser rejects as a module with
+   *"Expected a JavaScript-or-Wasm module script but the server responded with a
+   MIME type of text/html"*. Nothing in that message names the missing file. Read
+   the real name out of the glue before vendoring:
+   `grep -o 'ort-wasm[a-z0-9.-]*' node_modules/onnxruntime-web/dist/ort.webgpu.min.mjs`
+
+2. **Vite dev refuses to import anything that resolves into `public/`.**
+   *"This file is in /public and will be copied as-is during build without going
+   through the plugin transforms, and therefore should not be imported from source
+   code."* An absolute **path** (`/ort/x.mjs`) is resolved and rejected. An
+   absolute **URL with an origin** (`new URL('/ort/', location.origin).href`) is
+   treated as external and passed to the browser untouched. Use the origin form so
+   dev, `vite preview` and a deployed origin behave the same.
+
+Consequence: `public/model-bench.html` cannot run under `npm run dev` — a static
+page in `public/` importing a module from `public/` hits the same rule. It only
+works under `npm run build && npm run preview`.
+
+## In the code
+This repo:
+
+- `tools/check_mask_port.py` — compares the TypeScript mask→quad port against
+  Python on real masks. **Compare quad against the mask, not against Python's
+  quad**: Python's own quad is also an estimate, and on a non-quad mask it is the
+  worse of the two. Measured: TS 0.956 IoU vs Python 0.937, TS better in 57/59.
+- `eval/mask_to_quad.py` — its `approxPolyDP` is why the TS port cannot just
+  reuse `extremes()`: `extremes` takes the farthest hull pair, and on a
+  rectangular mask that pair is a diagonal, so the off-diagonal corners land
+  mid-side. A max-area inscribed quad is the correct replacement.
+- `train/model.py` `_match` — an `if` on tensor shapes is evaluated once at trace
+  time and becomes a constant in the ONNX graph. Always `interpolate`.
+
+Sibling repo `scanner-app`:
+
+- `scripts/vendor-ort.ts` — `ORT_VERSION`, `FILES`; re-run `npm run vendor:ort`.
+- `src/lib/detectModel.ts` — `wasmBase()` builds the origin URL, `modelReady()`
+  gates the fallback.
+- `src/lib/detectSheet.ts` — model first, `detectQuad` on null or not-ready.
+- `src/lib/source.ts` — `newId()`.
+- `vite.config.ts` — `resolve.conditions` forces the extern-wasm build;
+  `globIgnores` keeps 32 MB out of the PWA precache.

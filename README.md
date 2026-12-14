@@ -20,18 +20,21 @@ Bukan sistem terpisah. Hasilnya satu file `model.onnx` yang di-`import` app, jal
 
 ## Peta tahap
 
-| Tahap | Nama | Hasil | Perkiraan |
-|---|---|---|---|
-| 0 | Lingkungan | Python + PyTorch jalan | 1 jam |
-| 1 | Generator sintetis | 10.000 gambar + quad GT | 1 hari |
-| 2 | Baseline klasik | angka yang harus dikalahkan | 1 hari |
-| 3 | Model segmen | model 2 MB, mask kertas | 2–3 hari |
-| 4 | Mask → quad + eval | tabel akurasi per kondisi | 1 hari |
-| 5 | Fine-tune foto asli | model tahan foto HP | 3–5 hari |
-| 6 | Export ONNX → browser | jalan di scanner-app | 2 hari |
-| 7 | Integrasi + gerbang | ship atau buang | 1 hari |
+| Tahap | Nama | Hasil | Perkiraan | Aktual |
+|---|---|---|---|---|
+| 0 | Lingkungan | Python + PyTorch jalan | 1 jam | ✅ |
+| 1 | Generator sintetis | 14.000 gambar + quad GT | 1 hari | ✅ 65.8% off-frame |
+| 2 | Baseline klasik | angka yang harus dikalahkan | 1 hari | ✅ pass@10 40% sintetis |
+| 3 | Model segmen | model 2 MB, mask kertas | 2–3 hari | ✅ 1.05M param, IoU 0.989 |
+| 4 | Mask → quad + eval | tabel akurasi per kondisi | 1 hari | ✅ pass@10 95.6% sintetis |
+| 5 | Fine-tune foto asli | model tahan foto HP | 3–5 hari | ⚠️ v1 dipakai, v2 gagal |
+| 6 | Export ONNX → browser | jalan di scanner-app | 2 hari | ✅ 107 ms di HP |
+| 7 | Integrasi + gerbang | ship atau buang | 1 hari | ✅ ship (pass@20) |
 
-Realistis 3–4 minggu, tidak tiap hari.
+**Yang tidak lolos seperti rencana:** tahap 5. Model v1 hanya seri dengan baseline
+di pass@10 (25.4% vs 26.4%), dan percobaan v2 untuk menutup celah itu justru
+merosot ke 9.3%. Yang menyelamatkan tahap 7 adalah perubahan metrik gerbang ke
+pass@20, di mana model menang 43.7% vs 36.1%. Alasan lengkapnya di `LOGBOOK.md`.
 
 ---
 
@@ -41,6 +44,7 @@ Realistis 3–4 minggu, tidak tiap hari.
 model-document-finder/
   README.md              ← file ini (rencana + tabel angka)
   LOGBOOK.md             ← catatan belajar per tahap, diisi selama kerja
+  CARA-BUAT-MODEL.md     ← alur pembuatan dari awal sampai jalan di HP
   requirements.txt
   .gitignore
   data/                  ← gitignored, bisa puluhan GB
@@ -79,23 +83,61 @@ dan masukkan file itu ke git.
 
 ## Status sekarang
 
-- `.venv` sudah dibuat, `numpy` + `opencv-python` + `pillow` terpasang.
-  **`torch` belum** — tahap 3 belum bisa dimulai.
-- `gen/make_synth.py` + `gen/preview.py` jalan. 200 sampel pertama sudah dibuat.
-- Preview: `runs/preview/grid.png`.
-- Kecepatan: ~0.27 detik per sampel (single thread). 10.000 sampel ≈ 45 menit.
+**Selesai sampai tahap 7. Model sudah jalan di scanner-app.**
 
-**Catatan 2026-12-01:** `data/synth` dibuat 2026-11-29 19:31, sedangkan
-`gen/make_synth.py` diubah 2026-11-30 09:52 — data itu dari generator versi lama.
-Angkanya jauh lebih lunak: 0% rotasi >30°, 0% sampel keluar frame, sedangkan kode
-sekarang ~13% dan ~60%. **Regenerate sebelum dipakai.** Bukti angka + cara ukur:
-`tools/dataset_stats.py`, dan catatan lengkap per tahap di `LOGBOOK.md`.
+```
+model      DocFinder (MobileNetV3-Small + U-Net decoder), 1.05M param
+checkpoint runs/ft_real_v1/best.pt  4.1 MB
+onnx       export/model.onnx        4.20 MB, fp32, resolusi dinamis
+data       14.000 sintetis (D:\data\synth10k) + 216 foto asli berlabel
+di HP      107 ms median, WebGPU, gate 800 ms → lolos 7x
+```
+
+Angka terakhir di 216 foto asli:
+
+| metrik | detect.ts (classic) | model | delta |
+|---|---|---|---|
+| err p50 | 30.3 ‰ | **25.0 ‰** | -5.3 |
+| pass@10 | 26.4% | 25.4% | seri (CI95 -7.4..+5.1) |
+| pass@20 | 36.1% | **43.7%** | +7.6 |
+| null_rate | 0% | 1.4% | |
+| ms | ~40 | 107 | 2.7× lebih lambat |
+
+Yang **gagal** dan tidak akan diulang: menambah sampel kertas penuh-frame ke
+generator (`full_p = 0.25`). Target membaik +3.3 poin, tapi dua kelompok lain
+runtuh −18.8 dan −18.9; pass@10 total jatuh dari 25.4% ke 9.3%. Penyebabnya
+terbukti lewat `tools/mask_area_bias.py`: model jadi melebarkan mask (rasio 2.13
+di kertas kecil). Detail di `LOGBOOK.md` tahap 5.
+
+**Belum selesai:** LOGBOOK dan README sudah diperbarui, tapi pass@10 model pada
+216 foto **belum** diukur lewat jalur TypeScript (`detectModel.ts`) — yang ada
+baru paritas geometri dengan Python (TS 0.956 vs Python 0.937 IoU terhadap mask).
+
+Langkah reproduksi lengkap ada di bawah. `LOGBOOK.md` menyimpan apa yang benar-
+benar terjadi tiap tahap, termasuk yang gagal.
+
+**Catatan historis 2026-12-01:** `data/synth` lama dibuat 2026-11-29 dengan
+generator versi lama — 0% rotasi >30°, 0% keluar frame. Angka di README ini sudah
+dari dataset baru (14k, 65.8% off-frame). Bukti + cara ukur: `tools/dataset_stats.py`.
 
 ```powershell
 cd C:\Users\asraf\project-kantor\Diwan\project\model-document-finder
 .\.venv\Scripts\Activate.ps1
 python gen/make_synth.py --n 1000 --out data/synth
 python gen/preview.py --src data/synth --out runs/preview --n 20
+```
+
+**Untuk 10.000 sampel, jalankan per batch** (RAM 16 GB tidak cukup untuk 500 halaman
+sekaligus, dan `C:` hanya sisa ~1 GB — arahkan ke `D:`). Tiap batch menamai file dari
+`--start`, menolak menimpa, dan menambah index:
+
+```powershell
+python gen/make_synth.py --n 2000 --out D:\data\synth10k --start 0
+python gen/make_synth.py --n 2000 --out D:\data\synth10k --start 2000
+python gen/make_synth.py --n 2000 --out D:\data\synth10k --start 4000
+python gen/make_synth.py --n 2000 --out D:\data\synth10k --start 6000
+python gen/make_synth.py --n 2000 --out D:\data\synth10k --start 8000
+python tools/dataset_stats.py D:\data\synth10k
 ```
 
 **Catatan jujur:** preview pertama terlihat terlalu bersih — tekstur meja dan noise
@@ -280,7 +322,9 @@ def corner_error(pred, gt, diag):
     return float(d.mean() / diag * 1000)
 ```
 
-Sudut harus di urutan sama (TL, TR, BR, BL). Kalau pred bisa terbalik, coba 4 rotasi dan ambil terkecil.
+Sudut harus di urutan sama (TL, TR, BR, BL). Percobaan **4 rotasi × 2 arah putar**, ambil terkecil:
+`findContours` dan `boxPoints` OpenCV memberi urutan berlawanan arah dari quad GT, jadi rotasi
+saja tidak cukup — error 4 px bisa terbaca 500 px. Dijaga `eval/test_metrics.py`.
 
 **Yang dicatat:**
 
@@ -293,14 +337,38 @@ Pecahan per kondisi itu inti dari belajar. Angka rata-rata menyembunyikan segala
 
 **Opsional, tapi berharga:** ukur `scanner-app/src/lib/detect.ts` pada gambar yang sama lewat Playwright, supaya kamu tahu apakah baseline Python-mu lebih baik atau lebih buruk dari yang sudah ada.
 
-**Selesai kalau:** ada tabel seperti ini, terisi angka:
+**Selesai kalau:** ada tabel seperti ini, terisi angka.
 
-| kondisi | err_mean | pass@10 | null_rate |
-|---|---|---|---|
-| semua | ? | ? | ? |
-| rotasi>30° | ? | ? | ? |
-| area>90% | ? | ? | ? |
-| meja terang | ? | ? | ? |
+**Sudah dijalankan 2026-12-02** — `runs/baseline_test.json`, 2000 sampel test, detektor
+`baseline/detect_classic.py`. Corner error hanya sudut GT yang di dalam frame; deteksi
+gagal dihitung gagal, bukan dibuang.
+
+| kondisi | n | err_mean | err_p90 | pass@5 | pass@10 | pass@20 | null_rate |
+|---|---|---|---|---|---|---|---|
+| semua | 2000 | 103.1 | 292.7 | 38.4 | 40.2 | 43.6 | 0.0 |
+| di dalam frame | 685 | 113.8 | 307.7 | 43.1 | 44.7 | 47.6 | 0.0 |
+| keluar frame (≥1 sudut) | 1315 | 96.9 | 273.7 | 35.7 | 37.6 | 41.2 | 0.0 |
+| rotasi>30° | 233 | 134.6 | 338.0 | 36.4 | 40.2 | 43.5 | 0.0 |
+| area>90% | 116 | 87.5 | 228.3 | 28.1 | 28.1 | 32.8 | 0.0 |
+| meja terang | 824 | 193.8 | 337.8 | 6.8 | 6.9 | 7.4 | 0.0 |
+| meja gelap | 1176 | 39.4 | 137.9 | 60.6 | 63.6 | 68.9 | 0.0 |
+| ada distraktor | 311 | 45.0 | 178.3 | 57.3 | 59.0 | 66.3 | 0.0 |
+| tanpa distraktor | 1689 | 113.7 | 298.7 | 35.0 | 36.7 | 39.4 | 0.0 |
+
+**Yang harus dikalahkan model:** err_mean **103.1‰**, pass@10 **40.2%**. Titik terlemah
+baseline ada di `meja terang` (err 193.8, pass@10 6.9%) — satu ambang Otsu tidak bisa
+memisahkan kertas dari meja yang sama terangnya. Di situ model harus menang paling jelas.
+`null_rate` 0% karena `minAreaRect` selalu memberi tebakan; bukan berarti deteksinya bagus.
+
+**Cara mengulang / mengevaluasi model di tahap 4** — perintahnya sama, cukup ganti detektor:
+
+```powershell
+# baseline (sekarang)
+.venv\Scripts\python.exe eval\evaluate.py --src D:\data\synth10k --split 12000 14000 --out runs\baseline_test.json
+# model nanti: panggil evaluate() dari eval/evaluate.py dengan detect_fn milik model
+.venv\Scripts\python.exe eval\report.py runs\baseline_test.json --md
+.venv\Scripts\python.exe eval\test_metrics.py     # jaga metrik tetap benar
+```
 
 ---
 
@@ -412,6 +480,28 @@ def mask_to_quad(mask, th=0.5):
 2. **`cv2.cornerSubPix`** — perbaiki tiap sudut di citra grayscale resolusi penuh.
 
 **Selesai kalau:** tabel tahap 2 terisi ulang dengan baris "model", dan model menang di minimal satu kondisi sulit (rotasi, distraktor, atau meja terang).
+
+**Sudah dijalankan 2026-12-02** — `runs/model_test.json`, 2000 sampel test, sama dengan
+baseline. `mask_to_quad` dengan refine `fitLine` per sisi (bukan `cornerSubPix`).
+
+| kondisi | n | baseline err_mean | **model err_mean** | baseline pass@10 | **model pass@10** |
+|---|---|---|---|---|---|
+| semua | 2000 | 103.1 | **4.2** | 40.2 | **95.6** |
+| di dalam frame | 685 | 113.8 | 3.3 | 44.7 | 98.4 |
+| keluar frame (≥1 sudut) | 1315 | 96.9 | 4.7 | 37.6 | 94.0 |
+| rotasi>30° | 233 | 134.6 | 4.6 | 40.2 | 94.0 |
+| area>90% | 116 | 87.5 | 5.6 | 28.1 | 92.2 |
+| meja terang | 824 | 193.8 | **5.5** | 6.9 | **90.8** |
+| meja gelap | 1176 | 39.4 | 3.2 | 63.6 | 99.0 |
+| ada distraktor | 311 | 45.0 | 3.4 | 59.0 | 97.6 |
+| tanpa distraktor | 1689 | 113.7 | 4.3 | 36.7 | 95.2 |
+
+**Model menang di semua kondisi**, paling tajam di `meja terang` (35×) — titik di mana
+baseline Otsu hancur. Itu bukti model belajar bentuk dan kontras lokal, bukan sekadar
+meniru satu ambang.
+
+**Jangan lupa:** angka 4.2‰ ini dari data **sintetis**. Foto HP asli belum diuji —
+itu tahap 5, dan domain gap-nya nyata (meja sintetis dingin R−B −7.7, palet terbatas).
 
 ---
 
