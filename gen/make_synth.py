@@ -16,6 +16,8 @@ import argparse
 import json
 import math
 import random
+import sys
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -37,6 +39,7 @@ CFG = {
     "rot_max_sm": 15,            # derajat, untuk sampel rotasi kecil
     "persp":      0.10,          # jitter sudut (perspektif), fraksi sisi pendek
     "offframe_p": 0.10,          # 10% sampel kertas keluar tepi frame
+    "full_p":     0.25,          # kertas mengisi frame, utuh (lihat random_quad)
     # --- fotometri
     "lamp_k":     (0.05, 0.35),  # kekuatan gradien lampu
     "shadow_p":   0.60,          # peluang ada bayangan
@@ -68,7 +71,8 @@ def load_pages(root: Path, n: int, rng: random.Random) -> list[np.ndarray]:
 
 
 def load_backgrounds(root: Path, n: int, rng: random.Random) -> list[np.ndarray]:
-    files = sorted(list(root.glob("*.jpg")) + list(root.glob("*.png")))
+    files = sorted(list(root.glob("*.jpg")) + list(root.glob("*.png")) +
+                   list(root.glob("*.jpeg")))
     if files:
         out = []
         for f in files[:n]:
@@ -127,9 +131,38 @@ def random_quad(w: int, h: int, rng: random.Random) -> np.ndarray:
 
     Sudut dihasilkan langsung, bukan dicari: persegi rasio halaman, diberi
     jitter perspektif, diputar, lalu digeser. Label = nilai kembalian ini.
+
+    `CFG["full_p"]` = peluang kertas mengisi hampir seluruh frame tanpa meja.
+    Diukur 2026-12-11: 216 foto asli punya 13,9% kertas >0,90 frame dengan
+    NOL sudut keluar frame, sedangkan sintetis lama 6,4% dan SEMUANYA (902/902)
+    berasal dari jalur offframe. Model jadi belajar "kertas penuh = sudut hilang",
+    lalu kolaps di foto asli yang kertasnya penuh tapi utuh.
     """
     ar = PAGE_W / PAGE_H
     for _ in range(200):
+        if rng.random() < CFG["full_p"]:
+            # Kertas menutup frame, keempat sudut TETAP di dalam gambar.
+            # Rotasi wajib kecil: kertas yang mengisi frame lalu diputar jauh akan
+            # menyisakan sudut frame kosong, jadi luasnya jatuh di bawah 0,9. Foto
+            # asli dengan kertas >0,90 frame memang rotasinya ~0,2 derajat.
+            # Skala dihitung eksak: kotak (w0,h0) diputar th punya separuh-lebar
+            # (w0|cos|+h0|sin|)/2, jadi batas w0 = min(w/(c+s/ar), h/(s+c/ar)).
+            th = math.radians(rng.uniform(-0.4, 0.4))
+            t = rng.uniform(-math.pi, math.pi)
+            c, s = abs(math.cos(th)), abs(math.sin(th))
+            w0 = min(w / (c + s / ar), h / (s + c / ar)) * rng.uniform(0.99, 1.00)
+            h0 = w0 / ar
+            q = np.array([[-w0 / 2, -h0 / 2], [w0 / 2, -h0 / 2],
+                          [w0 / 2, h0 / 2], [-w0 / 2, h0 / 2]], np.float32)
+            cr, sr = math.cos(th), math.sin(th)
+            q = q @ np.array([[cr, sr], [-sr, cr]], np.float32)
+            q += (w / 2 + math.cos(t) * w * 0.004, h / 2 + math.sin(t) * h * 0.004)
+            if ((q[:, 0] >= 0).all() and (q[:, 0] <= w).all() and
+                    (q[:, 1] >= 0).all() and (q[:, 1] <= h).all() and
+                    cv2.isContourConvex(q.astype(np.int32))):
+                return q
+            continue
+
         area = rng.uniform(*CFG["area"])
         big = rng.random() < CFG["rot_p"]
         theta = math.radians(rng.uniform(0, CFG["rot_max"] if big else CFG["rot_max_sm"]))
@@ -263,19 +296,83 @@ def selftest() -> None:
     print("selftest ok — quad GT cocok dengan piksel kertas (IoU > 0.98)")
 
 
+def inspect_sources(pages_dir: Path, bg_dir: Path) -> int:
+    """Lapor kualitas folder sumber sebelum 18 foto diam-diam merusak dataset.
+
+    Dua jebakan yang sudah kejadian:
+    - foto meja (dokumen kecil di tengah) dipakai sebagai halaman → tiap sampel
+      mengajari model bahwa kertas itu persegi 1:1 dengan isi di tengah;
+    - semua gambar 1:1 (hasil resize) → AR tidak pernah bervariasi.
+    Exit 1 kalau ada yang gagal dibaca; sisanya cuma peringatan.
+    """
+    def scan(d: Path) -> list[Path]:
+        if not d.is_dir():
+            return []
+        return sorted([p for p in d.iterdir()
+                       if p.suffix.lower() in (".jpg", ".jpeg", ".png")])
+
+    pages, bgs = scan(pages_dir), scan(bg_dir)
+    print(f"halaman: {len(pages)} file di {pages_dir}")
+    print(f"meja:    {len(bgs)} file di {bg_dir}")
+
+    bad, square = [], 0
+    ars = []
+    for p in pages:
+        im = cv2.imread(str(p))
+        if im is None:
+            bad.append(p.name)
+            continue
+        h, w = im.shape[:2]
+        ar = w / h
+        ars.append(ar)
+        if abs(ar - 1.0) < 0.01:
+            square += 1
+    if bad:
+        print(f"  GAGAL DIBACA: {', '.join(bad)}")
+    if ars:
+        lo, hi = min(ars), max(ars)
+        print(f"  aspect ratio: {lo:.2f} .. {hi:.2f}"
+              f"{'  (portrait)' if hi < 0.9 else ''}")
+        if square == len(ars):
+            print("  PERINGATAN: semua halaman 1:1 — kemungkinan foto meja hasil "
+                  "crop, bukan scan dokumen.")
+            print("  Pakai crop yang isinya hanya kertas, atau taruh di data/backgrounds/.")
+        elif square > len(ars) // 2:
+            print(f"  PERINGATAN: {square}/{len(ars)} halaman 1:1.")
+    if not bgs:
+        print("  meja kosong → meja dibuat prosedural (terlalu bersih, lihat README)")
+    if not pages:
+        print("  halaman kosong → halaman dibuat prosedural")
+    return 1 if bad else 0
+
+
 # ---------------------------------------------------------------- main
 
 def main():
     global NG
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # panah "→"; cmd cp1252
     ap = argparse.ArgumentParser()
-    ap.add_argument("--n", type=int, default=1000)
+    ap.add_argument("--n", type=int, default=1000, help="jumlah sampel batch ini")
     ap.add_argument("--out", type=Path, default=Path("data/synth"))
-    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--start", type=int, default=0,
+                    help="nomor file pertama; pakai kelipatan --n untuk batch berikutnya")
+    ap.add_argument("--seed", type=int, default=None,
+                    help="default: sama dengan --start, supaya tiap batch beda isi")
     ap.add_argument("--pages", type=Path, default=Path("data/pages"))
     ap.add_argument("--backgrounds", type=Path, default=Path("data/backgrounds"))
+    ap.add_argument("--page-cap", type=int, default=48,
+                    help="batas halaman di RAM; 48 ≈ 300 MB. Naikkan kalau RAM cukup")
+    ap.add_argument("--bg-cap", type=int, default=16,
+                    help="batas meja di RAM; 16 ≈ 125 MB")
+    ap.add_argument("--force", action="store_true",
+                    help="izinkan menimpa batch yang sudah ada di rentang yang sama")
     ap.add_argument("--selftest", action="store_true", help="cek quad GT lalu keluar")
+    ap.add_argument("--check", action="store_true",
+                    help="lapor kualitas folder halaman/meja lalu keluar")
     args = ap.parse_args()
 
+    if args.seed is None:
+        args.seed = args.start
     rng = random.Random(args.seed)
     NG = np.random.default_rng(args.seed)
 
@@ -283,23 +380,51 @@ def main():
         selftest()
         return
 
-    args.out.mkdir(parents=True, exist_ok=True)
-    pages = load_pages(args.pages, max(8, args.n // 20), rng)
-    bgs = load_backgrounds(args.backgrounds, 64, rng)
-    print(f"pages={len(pages)} backgrounds={len(bgs)}")
+    if args.check:
+        raise SystemExit(inspect_sources(args.pages, args.backgrounds))
 
-    index = open(args.out / "quads.jsonl", "w", encoding="utf-8")
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    # --- penjaga: jangan pernah mencampur dua batch di rentang yang sama.
+    # Tanpa ini, batch kedua yang lupa --start akan menimpa JPEG batch pertama
+    # tapi index-nya tetap berisi 10.000 baris — dataset rusak tanpa error.
+    first = args.out / f"{args.start:06d}.jpg"
+    last = args.out / f"{args.start + args.n - 1:06d}.jpg"
+    clash = first.exists() or last.exists()
+    if clash and not args.force:
+        raise SystemExit(
+            f"rentang {args.start}..{args.start + args.n - 1} sudah ada di {args.out}.\n"
+            f"  batch berikutnya: --start {args.start + args.n}\n"
+            f"  atau timpa: --force")
+
+    n_pages = min(max(8, args.n // 20), args.page_cap)
+    pages = load_pages(args.pages, n_pages, rng)
+    bgs = load_backgrounds(args.backgrounds, args.bg_cap, rng)
+    mb = (sum(p.nbytes for p in pages) + sum(b.nbytes for b in bgs)) / 1e6
+    print(f"pages={len(pages)} backgrounds={len(bgs)} seed={args.seed} "
+          f"rentang={args.start}..{args.start + args.n - 1} (RAM ~{mb:.0f} MB)")
+
+    # Batch pertama menulis ulang index; batch berikutnya menambah.
+    mode = "a" if args.start > 0 and not args.force else "w"
+    index = open(args.out / "quads.jsonl", mode, encoding="utf-8")
     for i in range(args.n):
+        idx = args.start + i
         img, q = render(rng.choice(pages), rng.choice(bgs), rng)
-        name = f"{i:06d}.jpg"
+        name = f"{idx:06d}.jpg"
         cv2.imwrite(str(args.out / name), img,
                     [cv2.IMWRITE_JPEG_QUALITY, rng.randint(60, 95)])
         index.write(json.dumps({"file": name, "quad": q.round(2).tolist(),
                                 "w": W, "h": H}) + "\n")
         if (i + 1) % 100 == 0:
-            print(f"  {i + 1}/{args.n}")
+            print(f"  {idx + 1}/{args.start + args.n}")
     index.close()
-    print(f"done -> {args.out}")
+
+    # Catat batch apa yang masuk, supaya dataset bisa direproduksi per batch.
+    with open(args.out / "batches.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"start": args.start, "n": args.n, "seed": args.seed,
+                            "pages": len(pages), "backgrounds": len(bgs),
+                            "at": datetime.now().isoformat(timespec="seconds")}) + "\n")
+    print(f"done -> {args.out}  (batch {args.start}..{args.start + args.n - 1})")
 
 
 if __name__ == "__main__":
