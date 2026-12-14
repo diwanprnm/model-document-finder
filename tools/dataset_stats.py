@@ -21,7 +21,33 @@ def load_index(src: Path) -> list[dict]:
     path = src / "quads.jsonl"
     if not path.exists():
         raise SystemExit(f"{path} tidak ada — bukan folder dataset")
-    return [json.loads(l) for l in path.open(encoding="utf-8") if l.strip()]
+    rows = [json.loads(l) for l in path.open(encoding="utf-8") if l.strip()]
+    check_integrity(src, rows)
+    return rows
+
+
+def check_integrity(src: Path, rows: list[dict]) -> None:
+    """Tangkap kerusakan akibat batch yang salah digabung, sebelum angkanya dipakai.
+
+    Dua cara rusak yang diam-diam: index menunjuk file yang tidak ada, atau dua
+    baris menunjuk file yang sama (batch kedua menimpa tanpa --start).
+    """
+    names = [r["file"] for r in rows]
+    dup = len(names) - len(set(names))
+    missing = [n for n in names if not (src / n).exists()]
+    if dup or missing:
+        print(f"  PERINGATAN: {dup} entri duplikat, {len(missing)} file hilang "
+              f"dari {len(rows)} baris di {src}")
+        if missing[:3]:
+            print(f"    contoh hilang: {missing[:3]}")
+
+    # Ada JPEG yang tidak tercatat di index? (sisa batch yang index-nya ditimpa)
+    indexed = set(names)
+    on_disk = {p.name for p in src.glob("*.jpg")}
+    orphan = on_disk - indexed
+    if orphan:
+        print(f"  PERINGATAN: {len(orphan)} JPEG ada di disk tapi tidak ada di index "
+              f"(contoh: {sorted(orphan)[:3]})")
 
 
 def rotation_deg(quad) -> float:
@@ -31,13 +57,35 @@ def rotation_deg(quad) -> float:
     return abs(math.degrees(math.atan2(v[1], v[0])))
 
 
-def stats(src: Path) -> dict:
-    rows = load_index(src)
+def index_stats(rows: list[dict]) -> dict:
+    """Metrik yang cuma butuh quads.jsonl — tidak baca JPEG, jadi cepat."""
     ang = np.array([rotation_deg(r["quad"]) for r in rows])
     area = np.array([cv2.contourArea(np.asarray(r["quad"], np.float32)) / (r["w"] * r["h"])
                      for r in rows])
     outside = np.array([sum(not (0 <= x <= r["w"] and 0 <= y <= r["h"]) for x, y in r["quad"])
                         for r in rows])
+    return {
+        "n": len(rows),
+        "rot_p50": round(float(np.median(ang)), 1),
+        "rot_p90": round(float(np.quantile(ang, 0.9)), 1),
+        "rot_gt30_pct": round(float((ang > 30).mean() * 100), 1),
+        "area_p10": round(float(np.quantile(area, 0.1)), 2),
+        "area_p50": round(float(np.median(area)), 2),
+        "area_gt90_pct": round(float((area > 0.9).mean() * 100), 1),
+        "offframe_pct": round(float((outside > 0).mean() * 100), 1),
+        "offframe_all4_pct": round(float((outside == 4).mean() * 100), 1),
+    }
+
+
+def split_ranges(n: int, edges: list[int]) -> list[tuple[str, int, int]]:
+    """[0,10000,12000] + n=14000 -> [('0-9999',0,10000), ('10000-11999',10000,12000), ...]"""
+    cuts = [0] + [e for e in edges if 0 < e < n] + [n]
+    return [(f"{a}-{b - 1}", a, b) for a, b in zip(cuts, cuts[1:])]
+
+
+def stats(src: Path) -> dict:
+    rows = load_index(src)
+    base = index_stats(rows)
 
     pixel_hits, grain, sizes, desk = [], [], [], []
     for r in rows:
@@ -62,15 +110,8 @@ def stats(src: Path) -> dict:
 
     desk = np.mean(desk, 0) if desk else np.zeros(3)
     return {
+        **base,
         "dir": str(src).replace("\\", "/"),
-        "n": len(rows),
-        "rot_p50": round(float(np.median(ang)), 1),
-        "rot_p90": round(float(np.quantile(ang, 0.9)), 1),
-        "rot_gt30_pct": round(float((ang > 30).mean() * 100), 1),
-        "area_p10": round(float(np.quantile(area, 0.1)), 2),
-        "area_p50": round(float(np.median(area)), 2),
-        "area_gt90_pct": round(float((area > 0.9).mean() * 100), 1),
-        "offframe_pct": round(float((outside > 0).mean() * 100), 1),
         "distractor_pct": round(float(np.mean(pixel_hits) * 100), 1) if pixel_hits else 0.0,
         "grain": round(float(np.median(grain)), 1) if grain else 0.0,
         "jpg_kb": round(float(np.median(sizes)) / 1024, 1) if sizes else 0.0,
@@ -83,7 +124,21 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("src", type=Path)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--index-only", action="store_true",
+                    help="lewati JPEG; cuma metrik geometri (detik, bukan menit)")
+    ap.add_argument("--split", type=int, nargs="+", metavar="EDGE",
+                    help="batas split, mis. --split 10000 12000  (train/val/test)")
     args = ap.parse_args()
+
+    rows = load_index(args.src)
+    if args.split:
+        for name, a, b in split_ranges(len(rows), args.split):
+            s = index_stats(rows[a:b])
+            print(f"[{name}] " + " ".join(f"{k}={v}" for k, v in s.items()))
+        return
+    if args.index_only:
+        print(json.dumps(index_stats(rows), ensure_ascii=False))
+        return
 
     s = stats(args.src)
     if args.json:
